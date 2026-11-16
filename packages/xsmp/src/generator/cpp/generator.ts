@@ -556,7 +556,11 @@ export abstract class CppGenerator implements XsmpGenerator {
                 return `static_cast<${this.fqn(type)}>(${this.expressionValue(expr)})`;
             }
         }
-        return this.expressionValue(expr);
+        const rendered = this.expressionValue(expr);
+        if (getPTK(type) === PTK.Char8 && Solver.getValue(expr) instanceof Solver.IntegralValue) {
+            return `static_cast<::Smp::Char8>(${rendered})`;
+        }
+        return rendered;
     }
 
     protected expressionValue(expr: ast.Expression | undefined): string {
@@ -615,7 +619,14 @@ export abstract class CppGenerator implements XsmpGenerator {
                 return this.protectTrigraphs(text.replace(/\\(?:x([0-9a-fA-F]{2})|[\s\S])/g,
                     (escape, hex: string | undefined) => hex === undefined ? escape : `\\${Number.parseInt(hex, 16).toString(8).padStart(3, '0')}`));
             }
-            case ast.CharacterLiteral.$type: return (expr as ast.CharacterLiteral).$cstNode?.text as string;
+            case ast.CharacterLiteral.$type: {
+                const value = (expr as ast.CharacterLiteral).value;
+                const escaped = [...value].map(char => {
+                    const code = char.charCodeAt(0);
+                    return code < 32 || code >= 127 ? `\\${code.toString(8).padStart(3, '0')}` : this.escapeString(char);
+                }).join('');
+                return `'${escaped}'`;
+            }
             case ast.KeywordExpression.$type: return (expr as ast.KeywordExpression).name;
             case ast.NamedElementReference.$type: {
                 const value = (expr as ast.NamedElementReference).value;
