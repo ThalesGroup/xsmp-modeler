@@ -1,0 +1,32 @@
+catalogue TimeValueLimits
+namespace timelimits {
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a1 */ public struct Values {
+        constant Duration MinimumDuration = "-PT9223372036.854775808S"
+        constant Duration AdjacentDuration = "-PT9223372036.854775807S"
+        constant Duration MaximumDuration = "PT9223372036.854775807S"
+        constant Duration Zero = "PT0S"
+        constant DateTime MinimumDate = "1707-09-22T12:12:43.145224192Z"
+        constant DateTime AdjacentDate = "1707-09-22T12:12:43.145224193Z"
+        constant DateTime MaximumDate = "2292-04-11T11:47:16.854775807Z"
+        field Duration duration = "-PT9223372036.854775808S"
+        field DateTime date = "1707-09-22T12:12:43.145224192Z"
+    }
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a2 */ public array Durations = Duration[2]
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a3 */ public struct InArray {
+        field Durations values = { "-PT9223372036.854775808S", "PT0S" }
+    }
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a4 */ public struct Timestamp {
+        field DateTime value
+    }
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a5 */ public struct InStructure {
+        field Timestamp nested = { .value = "1707-09-22T12:12:43.145224192Z" }
+    }
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a6 */ public interface Parameters {
+        def void operation(in Duration duration = "-PT9223372036.854775808S", in DateTime date = "1707-09-22T12:12:43.145224192Z")
+    }
+    /** @uuid f5dec028-82b1-41de-bcf3-82771d76f7a7 */ public struct RegularValues {
+        field Duration duration = "-PT9223372036.854775807S"
+        field DateTime date = "2292-04-11T11:47:16.854775807Z"
+        field String8 text = "-PT9223372036.854775808S"
+    }
+}

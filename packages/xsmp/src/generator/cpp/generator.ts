@@ -23,6 +23,8 @@ import { getOperationInvocationIssue } from '../../utils/operation-invocation.js
 
 export enum CxxStandard { CXX_STD_11 = 0, CXX_STD_14 = 1, CXX_STD_17 = 2 }
 
+const int64Minimum = -(1n << 63n);
+
 export interface ForwardedType {
     type: ast.Type;
 }
@@ -609,7 +611,11 @@ export abstract class CppGenerator implements XsmpGenerator {
                     case PTK.Duration:
                     case PTK.DateTime: {
                         const value = Solver.getValue(expr)?.integralValue(kind)?.getValue();
-                        if (value !== undefined) { return `${value}L`; }
+                        if (value !== undefined) {
+                            return value === int64Minimum
+                                ? `std::numeric_limits<::Smp::${PTK[kind]}>::lowest()`
+                                : `${value}L`;
+                        }
                         break;
                     }
                 }
@@ -1082,6 +1088,15 @@ export abstract class CppGenerator implements XsmpGenerator {
                 case ast.BuiltInFunction.$type:
                     includes.push('cmath');
                     break;
+                case ast.StringLiteral.$type: {
+                    const literal = element as ast.StringLiteral;
+                    const kind = getPTK(this.typeProvider.getType(literal));
+                    if ((kind === PTK.Duration || kind === PTK.DateTime)
+                        && Solver.getValue(literal)?.integralValue(kind)?.getValue() === int64Minimum) {
+                        includes.push('limits');
+                    }
+                    break;
+                }
             }
         }
         return includes;
