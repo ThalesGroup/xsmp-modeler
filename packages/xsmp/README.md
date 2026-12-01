@@ -20,8 +20,8 @@ the XSMP Modeler repository and documentation site:
 npm install @xsmp/core
 ```
 
-The package targets modern Node.js runtimes. The XSMP Modeler workspace currently
-uses Node.js 22.13 or newer.
+The package targets modern Node.js runtimes. For development, the XSMP Modeler
+workspace pins Node.js 22.23.2 in `package.json`.
 
 ## What This Package Provides
 
