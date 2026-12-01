@@ -373,6 +373,6 @@
         "vscode-languageclient": "~10.1.2",
         "vscode-languageserver": "~10.1.2",
         "@xsmp/core": "2.1.0",
-        "vscode-languageserver-protocol": "3.18.4"
+        "vscode-languageserver-protocol": "3.18.7"
     }
 }
