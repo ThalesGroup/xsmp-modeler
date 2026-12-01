@@ -30,8 +30,8 @@ Requires VS Code **1.101 or newer**.
 
 ## Development
 
-Use Node.js 22.13 or newer, then run `npm ci`, `npm run build`, and `npm test`.
-The `tsc` command uses TypeScript 7. The `typescript` dependency aliases the
+Use Node.js 22.23.2 (pinned in `package.json`), then run `npm ci`, `npm run build`, and `npm test`.
+The `tsc` command uses TypeScript 7 through the `@typescript/compiler` alias. The `typescript` dependency aliases the
 TypeScript 6 compatibility package because ESLint still needs its JavaScript API,
 following the [official side-by-side setup](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-60).
 

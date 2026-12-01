@@ -24,7 +24,7 @@ jobs:
     - name: Use Node.js
       uses: actions/setup-node@v7
       with:
-        node-version: '22.13.0'
+        node-version-file: 'package.json'
     - name: Generate Langium sources
       shell: bash
       run: |
