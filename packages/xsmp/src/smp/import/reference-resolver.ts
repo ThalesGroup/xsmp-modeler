@@ -1,9 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type * as ast from '../../generated/ast-partial.js';
 import {
     detectSmpImportKind,
-    extractHrefFragment,
     getAttribute,
     getChildObjects,
     parseSmpXml,
@@ -13,32 +13,33 @@ import {
 } from './shared.js';
 import type { SmpWorkspaceIndex } from '../workspace-index.js';
 
-export interface SmpImportedTypeInfo {
-    readonly qname: string;
-    readonly namespace: string;
-    readonly node: SmpXmlObject;
+export type SmpCatalogueReferences = ReadonlyMap<string, SmpReference>;
+
+export interface SmpReference {
+    readonly name: string;
+    readonly node: SmpXmlObject | ast.NamedElement;
 }
 
-interface SmpExternalDocumentIndex {
+export interface SmpDocumentIndex {
     readonly kind: SmpImportKind;
     readonly documentName?: string;
-    readonly referenceTextById: Map<string, string>;
-    readonly typeById: Map<string, SmpImportedTypeInfo>;
-    readonly typeByQualifiedName: Map<string, SmpImportedTypeInfo>;
+    readonly references: SmpCatalogueReferences;
 }
 
 export class SmpExternalReferenceResolver {
     protected readonly inputDirectory: string;
-    protected readonly documentIndexCache = new Map<string, SmpExternalDocumentIndex | null>();
     protected readonly workspaceIndex: SmpWorkspaceIndex;
     protected readonly ambiguousHrefWarnings = new Set<string>();
     protected readonly mismatchedKindWarnings = new Set<string>();
     protected readonly unsupportedHrefWarnings = new Set<string>();
     protected readonly unresolvedIdWarnings = new Set<string>();
+    protected readonly loadedDocuments?: ReadonlyMap<string, SmpDocumentIndex | undefined>;
 
-    constructor(inputPath: string, workspaceIndex: SmpWorkspaceIndex) {
+    constructor(inputPath: string, workspaceIndex: SmpWorkspaceIndex,
+        loadedDocuments?: ReadonlyMap<string, SmpDocumentIndex | undefined>) {
         this.inputDirectory = path.dirname(path.resolve(inputPath));
         this.workspaceIndex = workspaceIndex;
+        this.loadedDocuments = loadedDocuments;
     }
 
     resolveReferenceText(
@@ -48,41 +49,23 @@ export class SmpExternalReferenceResolver {
         warnings: string[],
         fallbackLabel: string,
     ): string | undefined {
-        const typeInfo = this.resolveTypeInfoFromParts(href, fragment, title, warnings, fallbackLabel);
-        if (typeInfo) {
-            return typeInfo.qname;
-        }
-
-        const index = this.resolveExternalDocumentIndex(href, warnings, fallbackLabel);
-        if (!index) {
-            return undefined;
-        }
-
-        if (fragment && index.referenceTextById.has(fragment)) {
-            return index.referenceTextById.get(fragment);
-        }
-        if (title && index.referenceTextById.has(title)) {
-            return index.referenceTextById.get(title);
-        }
-
-        if (fragment) {
-            this.warnUnresolvedId(href, fragment, warnings, fallbackLabel);
-        }
-        return undefined;
+        return this.resolveReference(href, fragment, title, warnings, fallbackLabel)?.name;
     }
 
-    resolveTypeInfo(
-        link: SmpXmlObject | undefined,
+    resolveReference(
+        href: string | undefined,
+        fragment: string | undefined,
+        title: string | undefined,
         warnings: string[],
         fallbackLabel: string,
-    ): SmpImportedTypeInfo | undefined {
-        if (!link) {
-            return undefined;
+    ): SmpReference | undefined {
+        const index = this.resolveExternalDocumentIndex(href, warnings, fallbackLabel);
+        if (!index) return undefined;
+        const reference = lookupReference(index.references, fragment, title);
+        if (!reference && fragment) {
+            this.warnUnresolvedId(href, fragment, warnings, fallbackLabel);
         }
-        const href = getAttribute(link, 'xlink:href');
-        const fragment = extractHrefFragment(href);
-        const title = getAttribute(link, 'xlink:title');
-        return this.resolveTypeInfoFromParts(href, fragment, title, warnings, fallbackLabel);
+        return reference;
     }
 
     resolveDocumentName(
@@ -94,39 +77,6 @@ export class SmpExternalReferenceResolver {
         const index = this.resolveExternalDocumentIndex(fileReference, warnings, fallbackLabel, expectedKinds);
         if (index?.documentName) {
             return index.documentName;
-        }
-        return undefined;
-    }
-
-    protected resolveTypeInfoFromParts(
-        href: string | undefined,
-        fragment: string | undefined,
-        title: string | undefined,
-        warnings: string[],
-        fallbackLabel: string,
-    ): SmpImportedTypeInfo | undefined {
-        const index = this.resolveExternalDocumentIndex(href, warnings, fallbackLabel);
-        if (!index) {
-            return undefined;
-        }
-
-        if (fragment && index.typeById.has(fragment)) {
-            return index.typeById.get(fragment);
-        }
-        if (fragment && index.typeByQualifiedName.has(fragment)) {
-            return index.typeByQualifiedName.get(fragment);
-        }
-        if (title) {
-            const exact = index.typeByQualifiedName.get(title);
-            if (exact) {
-                return exact;
-            }
-            const suffixMatch = [...index.typeByQualifiedName.values()].find(candidate =>
-                candidate.qname === title || candidate.qname.endsWith(`.${title}`)
-            );
-            if (suffixMatch) {
-                return suffixMatch;
-            }
         }
         return undefined;
     }
@@ -150,52 +100,47 @@ export class SmpExternalReferenceResolver {
         warnings: string[],
         fallbackLabel: string,
         expectedKinds?: readonly SmpImportKind[],
-    ): SmpExternalDocumentIndex | undefined {
+    ): SmpDocumentIndex | undefined {
         const externalPath = this.resolveExternalDocumentPath(href, warnings, fallbackLabel);
-        if (!externalPath) {
-            return undefined;
-        }
-
-        const cachedIndex = this.workspaceIndex.getCachedExternalDocumentIndex(externalPath) as SmpExternalDocumentIndex | null | undefined;
-        if (cachedIndex !== undefined) {
-            return cachedIndex ?? undefined;
-        }
-        if (this.documentIndexCache.has(externalPath)) {
-            return this.documentIndexCache.get(externalPath) ?? undefined;
-        }
-
-        let parsedDocument: ParsedSmpXmlDocument;
-        try {
-            parsedDocument = parseSmpXml(fs.readFileSync(externalPath, 'utf-8'));
-        } catch {
-            this.documentIndexCache.set(externalPath, null);
-            this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, null);
-            return undefined;
-        }
-
-        const kind = detectSmpImportKind(parsedDocument);
-        if (!kind) {
-            const warningKey = `${externalPath}:${fallbackLabel}`;
-            if (!this.unsupportedHrefWarnings.has(warningKey)) {
-                this.unsupportedHrefWarnings.add(warningKey);
-                warnings.push(`External ${fallbackLabel} file '${externalPath}' is not a supported SMP import document; falling back to title or fragment text.`);
+        if (externalPath === null) return undefined;
+        let index: SmpDocumentIndex | undefined;
+        if (externalPath) {
+            const cached = this.workspaceIndex.getCachedExternalDocumentIndex(externalPath) as SmpDocumentIndex | null | undefined;
+            if (cached !== undefined) {
+                index = cached ?? undefined;
+            } else {
+                let parsedDocument: ParsedSmpXmlDocument;
+                try {
+                    parsedDocument = parseSmpXml(fs.readFileSync(externalPath, 'utf-8'));
+                } catch {
+                    this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, null);
+                    return undefined;
+                }
+                const kind = detectSmpImportKind(parsedDocument);
+                if (!kind) {
+                    const warningKey = `${externalPath}:${fallbackLabel}`;
+                    if (!this.unsupportedHrefWarnings.has(warningKey)) {
+                        this.unsupportedHrefWarnings.add(warningKey);
+                        warnings.push(`External ${fallbackLabel} file '${externalPath}' is not a supported SMP import document; falling back to title or fragment text.`);
+                    }
+                    this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, null);
+                    return undefined;
+                }
+                index = buildExternalDocumentIndex(kind, parsedDocument.root);
+                this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, index);
             }
-            this.documentIndexCache.set(externalPath, null);
-            this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, null);
-            return undefined;
+        } else {
+            const name = extractExternalFilePart(href);
+            index = name ? this.loadedDocuments?.get(name) : undefined;
         }
-        if (expectedKinds && !expectedKinds.includes(kind)) {
-            const warningKey = `${externalPath}:${fallbackLabel}:${expectedKinds.join('|')}`;
+        if (index && expectedKinds && !expectedKinds.includes(index.kind)) {
+            const warningKey = `${href}:${fallbackLabel}:${expectedKinds.join('|')}`;
             if (!this.mismatchedKindWarnings.has(warningKey)) {
                 this.mismatchedKindWarnings.add(warningKey);
-                warnings.push(`External ${fallbackLabel} file '${externalPath}' is a ${kind} document, expected ${expectedKinds.join(' or ')}; falling back to title or fragment text.`);
+                warnings.push(`External ${fallbackLabel} file '${externalPath ?? href}' is a ${index.kind} document, expected ${expectedKinds.join(' or ')}; falling back to title or fragment text.`);
             }
             return undefined;
         }
-
-        const index = buildExternalDocumentIndex(kind, parsedDocument.root);
-        this.documentIndexCache.set(externalPath, index);
-        this.workspaceIndex.setCachedExternalDocumentIndex(externalPath, index);
         return index;
     }
 
@@ -203,7 +148,7 @@ export class SmpExternalReferenceResolver {
         href: string | undefined,
         warnings: string[],
         fallbackLabel: string,
-    ): string | undefined {
+    ): string | null | undefined {
         const filePart = extractExternalFilePart(href);
         if (!filePart) {
             return undefined;
@@ -243,148 +188,81 @@ export class SmpExternalReferenceResolver {
                     `Multiple SMP files match external ${fallbackLabel} href '${filePart}': ${candidateList}. Not selecting one.`,
                 );
             }
-            return undefined;
+            return null;
         }
 
         return candidates[0];
     }
 }
 
-function buildExternalDocumentIndex(kind: SmpImportKind, root: SmpXmlObject): SmpExternalDocumentIndex {
-    switch (kind) {
-        case 'catalogue':
-            return buildExternalCatalogueIndex(root);
-        case 'configuration':
-            return buildExternalConfigurationIndex(root);
-        case 'linkbase':
-            return buildExternalSimpleNamedDocumentIndex(kind, root);
-        case 'assembly':
-            return buildExternalSimpleNamedDocumentIndex(kind, root);
-        case 'schedule':
-            return buildExternalScheduleIndex(root);
-    }
-}
-
-function buildExternalCatalogueIndex(root: SmpXmlObject): SmpExternalDocumentIndex {
-    const { typeById, typeByQualifiedName } = collectCatalogueTypeInfos(getChildObjects(root, 'Namespace'));
-
-    const referenceTextById = new Map<string, string>();
-    for (const [id, info] of typeById) {
-        referenceTextById.set(id, info.qname);
-    }
-
-    return createExternalDocumentIndex('catalogue', getAttribute(root, 'Name'), referenceTextById, typeById, typeByQualifiedName);
-}
-
-export function collectCatalogueTypeInfos(namespaces: readonly SmpXmlObject[]): {
-    readonly typeById: Map<string, SmpImportedTypeInfo>;
-    readonly typeByQualifiedName: Map<string, SmpImportedTypeInfo>;
-} {
-    const typeById = new Map<string, SmpImportedTypeInfo>();
-    const typeByQualifiedName = new Map<string, SmpImportedTypeInfo>();
-    for (const namespace of namespaces) {
-        indexCatalogueNamespaceTypes(namespace, [], typeById, typeByQualifiedName);
-    }
-    return { typeById, typeByQualifiedName };
-}
-
-function indexCatalogueNamespaceTypes(
-    namespace: SmpXmlObject,
-    namespaceParts: readonly string[],
-    typeById: Map<string, SmpImportedTypeInfo>,
-    typeByQualifiedName: Map<string, SmpImportedTypeInfo>,
-): void {
-    const name = getAttribute(namespace, 'Name');
-    if (!name) {
-        return;
-    }
-
-    const nextParts = [...namespaceParts, name];
-    const namespaceName = nextParts.join('.');
-    for (const type of getChildObjects(namespace, 'Type')) {
-        const typeName = getAttribute(type, 'Name');
-        if (!typeName) {
-            continue;
-        }
-        const qname = `${namespaceName}.${typeName}`;
-        const info: SmpImportedTypeInfo = {
-            qname,
-            namespace: namespaceName,
-            node: type,
-        };
-        typeByQualifiedName.set(qname, info);
-        const id = getAttribute(type, 'Id');
-        if (id) {
-            typeById.set(id, info);
+/** ID and qualified-name aliases share the same reference object. */
+export function lookupReference(
+    references: SmpCatalogueReferences,
+    fragment: string | undefined,
+    title: string | undefined,
+): SmpReference | undefined {
+    const exact = (fragment && references.get(fragment)) || (title && references.get(title));
+    if (exact) return exact;
+    if (!title) return undefined;
+    let match: SmpReference | undefined;
+    for (const reference of references.values()) {
+        if (reference.name.endsWith(`.${title}`)) {
+            if (match && match !== reference) return undefined;
+            match = reference;
         }
     }
+    return match;
+}
 
-    for (const nested of getChildObjects(namespace, 'Namespace')) {
-        indexCatalogueNamespaceTypes(nested, nextParts, typeById, typeByQualifiedName);
+function buildExternalDocumentIndex(kind: SmpImportKind, root: SmpXmlObject): SmpDocumentIndex {
+    const documentName = getAttribute(root, 'Name');
+    if (kind === 'catalogue') {
+        return { kind, documentName, references: collectCatalogueReferences(getChildObjects(root, 'Namespace')) };
     }
-}
-
-function buildExternalConfigurationIndex(root: SmpXmlObject): SmpExternalDocumentIndex {
-    const referenceTextById = new Map<string, string>();
-    const name = getAttribute(root, 'Name');
-    const id = getAttribute(root, 'Id');
-    addNamedReference(referenceTextById, name, id);
-    return createExternalDocumentIndex('configuration', name, referenceTextById);
-}
-
-function buildExternalSimpleNamedDocumentIndex(kind: SmpImportKind, root: SmpXmlObject): SmpExternalDocumentIndex {
-    const referenceTextById = new Map<string, string>();
-    const name = getAttribute(root, 'Name');
-    const id = getAttribute(root, 'Id');
-    addNamedReference(referenceTextById, name, id);
-    return createExternalDocumentIndex(kind, name, referenceTextById);
-}
-
-function buildExternalScheduleIndex(root: SmpXmlObject): SmpExternalDocumentIndex {
-    const referenceTextById = new Map<string, string>();
-    const scheduleName = getAttribute(root, 'Name');
-    const scheduleId = getAttribute(root, 'Id');
-    addNamedReference(referenceTextById, scheduleName, scheduleId);
-
-    for (const task of getChildObjects(root, 'Task')) {
-        const taskName = getAttribute(task, 'Name');
-        if (!taskName) {
-            continue;
+    const references = new Map<string, SmpReference>();
+    const ids: Array<[string, SmpReference]> = [];
+    if (documentName) {
+        const reference = { name: documentName, node: root };
+        references.set(documentName, reference);
+        const id = getAttribute(root, 'Id');
+        if (id) ids.push([id, reference]);
+    }
+    if (kind === 'schedule') {
+        for (const task of getChildObjects(root, 'Task')) {
+            const name = getAttribute(task, 'Name');
+            if (!name) continue;
+            const reference = { name: documentName ? `${documentName}.${name}` : name, node: task };
+            references.set(name, reference);
+            references.set(reference.name, reference);
+            const id = getAttribute(task, 'Id');
+            if (id) ids.push([id, reference]);
         }
-        const qualifiedTaskName = scheduleName ? `${scheduleName}.${taskName}` : taskName;
-        const taskId = getAttribute(task, 'Id');
-        if (taskId) {
-            referenceTextById.set(taskId, qualifiedTaskName);
+    }
+    for (const [id, reference] of ids) references.set(id, reference);
+    return { kind, documentName, references };
+}
+
+export function collectCatalogueReferences(namespaces: readonly SmpXmlObject[]): Map<string, SmpReference> {
+    const references = new Map<string, SmpReference>();
+    const ids: Array<[string, SmpReference]> = [];
+    const visit = (namespace: SmpXmlObject, parent: string) => {
+        const name = getAttribute(namespace, 'Name');
+        if (!name) return;
+        const namespaceName = parent ? `${parent}.${name}` : name;
+        for (const type of getChildObjects(namespace, 'Type')) {
+            const typeName = getAttribute(type, 'Name');
+            if (!typeName) continue;
+            const reference = { name: `${namespaceName}.${typeName}`, node: type };
+            references.set(reference.name, reference);
+            const id = getAttribute(type, 'Id');
+            if (id) ids.push([id, reference]);
         }
-        referenceTextById.set(taskName, qualifiedTaskName);
-    }
-
-    return createExternalDocumentIndex('schedule', scheduleName, referenceTextById);
-}
-
-function addNamedReference(referenceTextById: Map<string, string>, name: string | undefined, id: string | undefined): void {
-    if (id && name) {
-        referenceTextById.set(id, name);
-    }
-    if (name) {
-        referenceTextById.set(name, name);
-    }
-}
-
-function createExternalDocumentIndex(
-    kind: SmpImportKind,
-    documentName: string | undefined,
-    referenceTextById: Map<string, string>,
-    typeById: Map<string, SmpImportedTypeInfo> = new Map(),
-    typeByQualifiedName: Map<string, SmpImportedTypeInfo> = new Map(),
-): SmpExternalDocumentIndex {
-    return {
-        kind,
-        documentName,
-        referenceTextById,
-        typeById,
-        typeByQualifiedName,
+        for (const nested of getChildObjects(namespace, 'Namespace')) visit(nested, namespaceName);
     };
+    for (const namespace of namespaces) visit(namespace, '');
+    // Explicit IDs take precedence regardless of namespace or declaration order.
+    for (const [id, reference] of ids) references.set(id, reference);
+    return references;
 }
 
 function extractExternalFilePart(href: string | undefined): string | undefined {

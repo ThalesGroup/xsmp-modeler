@@ -370,7 +370,7 @@ export function renderReferenceText(
             return title ?? fragment;
         }
         if (fragment && isValidQualifiedName(fragment)) {
-            return fragment.startsWith('Smp.') && title ? title : fragment;
+            return fragment;
         }
         if (title && isValidQualifiedName(title)) {
             return title;
@@ -378,9 +378,6 @@ export function renderReferenceText(
     }
 
     if (href && fragment && isValidQualifiedName(fragment)) {
-        if (fragment.startsWith('Smp.') && title) {
-            return title;
-        }
         return fragment;
     }
     if (title && isValidQualifiedName(title)) {

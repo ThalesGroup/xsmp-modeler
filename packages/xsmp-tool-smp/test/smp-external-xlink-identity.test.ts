@@ -51,11 +51,30 @@ describe('SMP external XLink identity', () => {
         expect(result.content).toContain('field local.ShortText selfValue');
     });
 
-    test('uses the external enumeration definition when recovering a default literal', async () => {
+    test.each(['local', 'external'])('prefers an explicit ID over a qualified name in a %s catalogue', async location => {
+        const namespace = location === 'local' ? 'local' : 'external';
+        const types = `<Type xsi:type="Types:String" Id="${namespace}.Target" Name="IdentifierTarget" Uuid="11111111-1111-1111-1111-111111111111" Length="32"/>
+            <Type xsi:type="Types:String" Id="other-id" Name="Target" Uuid="22222222-2222-2222-2222-222222222222" Length="2"/>`;
+        if (location === 'external') write('foreign.smpcat', catalogue('Foreign', namespace, types));
+        const prefix = location === 'local' ? '#' : 'foreign.smpcat#';
+        const input = write('owner.smpcat', catalogue('Owner', 'local',
+            (location === 'local' ? types : '') + model(
+                field('byId', `${prefix}${namespace}.Target`) +
+                field('byQualifiedName', `${prefix}${namespace}.IdentifierTarget`),
+            )));
+
+        const result = await render(input);
+        const expected = location === 'local' ? 'IdentifierTarget' : 'external.IdentifierTarget';
+        expect(result.warnings).toEqual([]);
+        expect(result.content).toContain(`field ${expected} byId`);
+        expect(result.content).toContain(`field ${expected} byQualifiedName`);
+    });
+
+    test.each(['Shared', 'external.Mode'])('uses external enumeration %s when recovering a default literal', async fragment => {
         write('foreign.smpcat', catalogue('Foreign', 'external', '<Type xsi:type="Types:Enumeration" Id="Shared" Name="Mode" Uuid="11111111-1111-1111-1111-111111111111"><Literal Id="external.Mode.ExternalValue" Name="ExternalValue" Value="1"/></Type>'));
         const input = write('owner.smpcat', catalogue('Owner', 'local',
             '<Type xsi:type="Types:Enumeration" Id="Shared" Name="Mode" Uuid="22222222-2222-2222-2222-222222222222"><Literal Id="local.Mode.LocalValue" Name="LocalValue" Value="1"/></Type>' + model(
-                field('externalValue', 'foreign.smpcat#Shared', '<Default xsi:type="Types:EnumerationValue" Value="1"/>') +
+                field('externalValue', `foreign.smpcat#${fragment}`, '<Default xsi:type="Types:EnumerationValue" Value="1"/>') +
                 field('localValue', '#Shared', '<Default xsi:type="Types:EnumerationValue" Value="1"/>'),
             )));
         const result = await render(input);

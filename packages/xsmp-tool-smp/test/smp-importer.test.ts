@@ -1,12 +1,12 @@
 import { afterEach, beforeAll, describe, expect, test } from 'vitest';
-import { EmptyFileSystem, type LangiumDocument, URI } from 'langium';
+import { AstUtils, EmptyFileSystem, type LangiumDocument, URI } from 'langium';
 import { clearDocuments, parseHelper } from 'langium/test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createXsmpServices } from '@xsmp/core';
 import * as ast from '@xsmp/core/ast';
-import { SmpImportService } from '@xsmp/core/smp';
+import { SmpExternalReferenceResolver, SmpImportService } from '@xsmp/core/smp';
 import {
     detectSmpImportKind,
     getDefaultImportedXsmpPath,
@@ -16,6 +16,7 @@ import {
 } from '@xsmp/core/smp';
 import { SmpGenerator } from '@xsmp/tool-smp';
 import { setGeneratedBy } from '@xsmp/core/generator';
+import { fqn } from '@xsmp/core/utils';
 import { rebuildTestDocuments } from './test-services.js';
 
 let services: ReturnType<typeof createXsmpServices>;
@@ -51,6 +52,56 @@ afterEach(async () => {
 });
 
 describe('SMP importer', () => {
+    test.each([
+        ['ECSS_SMP_2020', 'Smp.Services.IEventManager', 'IEventManager'],
+        ['ECSS_SMP_2020', 'Smp.Services.IEventManager', undefined],
+        ['ECSS_SMP_2020', 'Smp.Services.IEventManager', 'WrongTitle'],
+        ['ECSS_SMP_2025', 'Smp.Services.IEventManager', 'IEventManager'],
+        ['ECSS_SMP_2025', '_smp2_Smp.xml_Smp.Services.IEventManager', 'WrongTitle'],
+        ['ECSS_SMP_2025', '_smp2_Smp.xml_Smp.Services.IEventManager', undefined],
+    ])('resolves %s builtin fragment %s independently of title %s', async (standard, fragment, title) => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsmp-smp-import-service-'));
+        tempDirs.push(tempDir);
+        fs.mkdirSync(path.join(tempDir, 'src'));
+        const projectDocument = await parseProject(
+            `project 'demo' using '${standard}'\nsource 'src'\n`,
+            { documentUri: URI.file(path.join(tempDir, 'xsmp.project')).toString() },
+        );
+        documents.push(projectDocument);
+        await rebuildTestDocuments(services, [projectDocument]);
+
+        const inputPath = path.join(tempDir, 'src', 'demo.smpcat');
+        fs.writeFileSync(inputPath, `<?xml version="1.0" encoding="UTF-8"?>
+<Catalogue:Catalogue xmlns:Catalogue="http://www.ecss.nl/smp/2019/Smdl/Catalogue" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xlink="http://www.w3.org/1999/xlink" Id="Demo" Name="Demo">
+  <Namespace Name="demo">
+    <Type xsi:type="Catalogue:Interface" Id="demo.IEventManager" Name="IEventManager" Uuid="22222222-2222-2222-2222-222222222222"/>
+    <Type xsi:type="Catalogue:Interface" Id="demo.IEvents" Name="IEvents" Uuid="11111111-1111-1111-1111-111111111111">
+      <Base ${title === undefined ? '' : `xlink:title="${title}"`} xlink:href="http://www.ecss.nl/smp/2019/Smdl#${fragment}"/>
+    </Type>
+  </Namespace>
+</Catalogue:Catalogue>
+`, 'utf-8');
+
+        const result = await new SmpImportService(services.shared).importFile({ inputPath });
+        const document = await parseCatalogue(fs.readFileSync(result.outputPath, 'utf-8'), {
+            documentUri: URI.file(result.outputPath).toString(),
+        });
+        documents.push(document);
+        await rebuildTestDocuments(services, [document]);
+
+        expect(result.warnings).toEqual([]);
+        expect(document.diagnostics?.filter(diagnostic => diagnostic.severity === 1)).toEqual([]);
+        const derived = document.parseResult.value.elements[0].elements.find(type => type.name === 'IEvents');
+        expect(ast.isInterface(derived)).toBe(true);
+        if (ast.isInterface(derived)) {
+            const target = derived.base[0].ref;
+            expect(fqn(target)).toBe('Smp.Services.IEventManager');
+            expect(AstUtils.getDocument(target!).uri.path).toBe(standard === 'ECSS_SMP_2020'
+                ? '/ecss.smp@ECSS_SMP_2020.xsmpcat'
+                : '/ecss.smp.l1@ECSS_SMP_2025.xsmpcat');
+        }
+    });
+
     test('detects supported roots and default output paths', () => {
         expect(getDefaultImportedXsmpPath('/tmp/demo.smpcat')).toBe('/tmp/demo.xsmpcat');
         expect(getDefaultImportedXsmpPath('/tmp/demo.smpcfg')).toBe('/tmp/demo.xsmpcfg');
@@ -111,6 +162,8 @@ describe('SMP importer', () => {
         expect(result.warnings).toEqual([]);
         expect(document.parseResult.parserErrors).toHaveLength(0);
         expect(ast.isCatalogue(document.parseResult.value)).toBe(true);
+        expect(importedText).toContain('@Attributes.View(');
+        expect(importedText).toContain('field Smp.Bool hidden_field');
 
         setGeneratedBy(false);
         const generator = new SmpGenerator(services.shared);
@@ -171,8 +224,8 @@ describe('SMP importer', () => {
 
         expect(result.warnings).toEqual([]);
         expect(importedText).toContain('abstract model Root');
-        expect(importedText).toContain('input transient field Bool enabled = true');
-        expect(importedText).toContain('field Bool disabled = false');
+        expect(importedText).toContain('input transient field Smp.Bool enabled = true');
+        expect(importedText).toContain('field Smp.Bool disabled = false');
     });
 
     test('imports a configuration and regenerates the same SMP XML', async () => {
@@ -545,6 +598,22 @@ ${elements}
         expect(document.parseResult.parserErrors).toHaveLength(0);
     });
 
+    test('keeps explicit task IDs ahead of qualified-name aliases in external schedules', () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsmp-smp-task-ids-'));
+        tempDirs.push(tempDir);
+        fs.writeFileSync(path.join(tempDir, 'flow.smpsed'), `<Schedule:Schedule xmlns:Schedule="http://www.ecss.nl/smp/2025/Smdl/Schedule" Id="Flow" Name="Flow">
+  <Task Id="Flow.Second" Name="First"/>
+  <Task Id="id2" Name="Second"/>
+</Schedule:Schedule>`);
+        const resolver = new SmpExternalReferenceResolver(path.join(tempDir, 'owner.smpsed'), services.shared.SmpWorkspaceIndex);
+        const warnings: string[] = [];
+        for (const fragment of ['Flow.Second', 'Flow.First']) {
+            expect(resolver.resolveReferenceText(`flow.smpsed#${fragment}`, fragment, undefined, warnings, 'task')).toBe('Flow.First');
+        }
+        expect(resolver.resolveReferenceText('flow.smpsed#id2', 'id2', undefined, warnings, 'task')).toBe('Flow.Second');
+        expect(warnings).toEqual([]);
+    });
+
     test('falls back to task titles when external schedule task ids cannot be resolved', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsmp-smp-import-sed-missing-id-'));
         tempDirs.push(tempDir);
@@ -584,7 +653,7 @@ ${elements}
         await expect(importer.importFile({ inputPath })).rejects.toThrow(/Unsupported SMP XML root/u);
     });
 
-    test('resolves external catalogue href ids by loading the referenced SMP file', async () => {
+    test.each(['dep.struct.custom', 'dep.ExternalStruct'])('resolves external catalogue fragment %s despite a misleading title', async fragment => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsmp-smp-import-external-cat-'));
         tempDirs.push(tempDir);
         const dependencyPath = path.join(tempDir, 'dependency.smpcat');
@@ -601,7 +670,7 @@ ${elements}
   <Namespace Name="main">
     <Type xsi:type="Types:Structure" Id="main.LocalStruct" Name="LocalStruct">
       <Field Id="main.LocalStruct.external" Name="external">
-        <Type xlink:href="dependency.smpcat#dep.struct.custom"/>
+        <Type xlink:href="dependency.smpcat#${fragment}" xlink:title="WrongTitle"/>
       </Field>
     </Type>
   </Namespace>

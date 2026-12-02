@@ -1,12 +1,15 @@
-import { URI } from 'langium';
+import { AstUtils, URI, UriUtils } from 'langium';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { XsmpSharedServices } from '../../xsmp-module.js';
+import * as ast from '../../generated/ast-partial.js';
+import { getStandardBuiltinExportName, isBuiltinLibrary } from '../../builtins.js';
+import { VisibilityCache } from '../../workspace/visibility-cache.js';
 import { importAssembly } from './assembly.js';
 import { importCatalogue } from './catalogue.js';
 import { importConfiguration } from './configuration.js';
 import { importLinkBase } from './linkbase.js';
-import { SmpExternalReferenceResolver } from './reference-resolver.js';
+import { SmpExternalReferenceResolver, type SmpCatalogueReferences, type SmpDocumentIndex, type SmpReference } from './reference-resolver.js';
 import { importSchedule } from './schedule.js';
 import {
     collectSmpSearchRoots,
@@ -40,6 +43,8 @@ const smpDocumentImporters: Record<SmpImportKind, SmpDocumentImporter> = {
 
 export class SmpImportService {
     protected readonly services: XsmpSharedServices;
+    protected readonly catalogueReferences = new WeakMap<ast.Catalogue, SmpCatalogueReferences>();
+    protected readonly loadedCatalogues = new VisibilityCache<ReadonlyMap<string, SmpDocumentIndex | undefined>>();
 
     constructor(services: XsmpSharedServices) {
         this.services = services;
@@ -101,7 +106,8 @@ export class SmpImportService {
         );
 
         const warnings: string[] = [];
-        const referenceResolver = new SmpExternalReferenceResolver(inputPath, workspaceIndex);
+        const referenceResolver = new SmpExternalReferenceResolver(inputPath, workspaceIndex,
+            this.getLoadedCatalogues(request.outputUri));
         const content = this.importParsedDocument(kind, parsedDocument.root, warnings, referenceResolver);
         await this.ensureImportedDocumentParses(content, request.outputUri);
 
@@ -110,6 +116,49 @@ export class SmpImportService {
             content,
             warnings,
         };
+    }
+
+    protected getLoadedCatalogues(contextUri: URI): ReadonlyMap<string, SmpDocumentIndex | undefined> {
+        const visibleUris = this.services.workspace.ProjectManager.getVisibleUrisForUri(contextUri);
+        return this.loadedCatalogues.get(visibleUris, () => {
+            const result = new Map<string, SmpDocumentIndex | undefined>();
+            for (const uri of visibleUris) {
+                const documentUri = URI.parse(uri);
+                if (!isBuiltinLibrary(documentUri)) continue;
+                const catalogue = this.services.workspace.LangiumDocuments.getDocument(documentUri)?.parseResult.value;
+                if (ast.isCatalogue(catalogue)) {
+                    const name = getStandardBuiltinExportName(documentUri)
+                        ?? UriUtils.basename(documentUri).replace(/\.xsmpcat$/i, '.smpcat');
+                    // A basename shared by contributions does not identify a unique catalogue.
+                    result.set(name, result.has(name) ? undefined : {
+                        kind: 'catalogue', documentName: catalogue.name, references: this.getCatalogueReferences(catalogue),
+                    });
+                }
+            }
+            return result;
+        });
+    }
+
+    protected getCatalogueReferences(catalogue: ast.Catalogue): SmpCatalogueReferences {
+        const cached = this.catalogueReferences.get(catalogue);
+        if (cached) return cached;
+
+        const uri = AstUtils.getDocument(catalogue).uri.toString();
+        const descriptions = this.services.workspace.IndexManager.allElements(undefined, new Set([uri])).toArray();
+        const references = new Map<string, SmpReference>();
+        const ids: Array<[string, SmpReference]> = [];
+        for (const description of descriptions) {
+            if (ast.isNamedElement(description.node)) {
+                const reference = { name: description.name, node: description.node };
+                references.set(reference.name, reference);
+                const id = this.services.DocumentationHelper.getId(description.node);
+                if (id) ids.push([id, reference]);
+            }
+        }
+        // Explicit IDs take precedence over qualified names, regardless of declaration order.
+        for (const [id, reference] of ids) references.set(id, reference);
+        this.catalogueReferences.set(catalogue, references);
+        return references;
     }
 
     protected async ensureImportedDocumentParses(content: string, outputUri: URI): Promise<void> {
