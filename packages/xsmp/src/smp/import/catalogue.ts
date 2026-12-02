@@ -1,5 +1,7 @@
 import type * as CatalogueModel from '../model/catalogue.js';
-import { collectCatalogueTypeInfos, type SmpExternalReferenceResolver, type SmpImportedTypeInfo } from './reference-resolver.js';
+import * as ast from '../../generated/ast-partial.js';
+import { fqn } from '../../utils/xsmp-utils.js';
+import { collectCatalogueReferences, lookupReference, type SmpCatalogueReferences, type SmpExternalReferenceResolver, type SmpReference } from './reference-resolver.js';
 import {
     asArray,
     getAttribute,
@@ -19,8 +21,6 @@ import {
     type SmpXmlObject,
 } from './shared.js';
 
-type TypeInfo = SmpImportedTypeInfo;
-
 interface StructureFieldInfo {
     readonly name: string;
     readonly type?: SmpXmlObject;
@@ -28,8 +28,7 @@ interface StructureFieldInfo {
 
 interface CatalogueImportContext {
     readonly warnings: string[];
-    readonly typeById: Map<string, TypeInfo>;
-    readonly typeByQualifiedName: Map<string, TypeInfo>;
+    readonly references: SmpCatalogueReferences;
     readonly referenceResolver: SmpExternalReferenceResolver;
 }
 
@@ -38,11 +37,9 @@ export function importCatalogue(
     warnings: string[],
     referenceResolver: SmpExternalReferenceResolver,
 ): string {
-    const indexedTypes = collectCatalogueTypeInfos(getChildObjects(root as unknown as SmpXmlObject, 'Namespace'));
     const context: CatalogueImportContext = {
         warnings,
-        typeById: indexedTypes.typeById,
-        typeByQualifiedName: indexedTypes.typeByQualifiedName,
+        references: collectCatalogueReferences(getChildObjects(root as unknown as SmpXmlObject, 'Namespace')),
         referenceResolver,
     };
     const attributes = renderAppliedAttributes(getChildObjects(root as unknown as SmpXmlObject, 'Metadata'), context, undefined);
@@ -76,14 +73,15 @@ function resolveLocalReferenceText(
     context: CatalogueImportContext,
     currentNamespace: string | undefined,
 ): string | undefined {
-    const localTypeInfo = resolveLocalTypeInfo(fragment, title, context);
+    const localTypeInfo = lookupReference(context.references, fragment, title);
     if (!localTypeInfo) {
         return undefined;
     }
-    if (currentNamespace && localTypeInfo.namespace === currentNamespace) {
-        return localTypeInfo.qname.slice(localTypeInfo.qname.lastIndexOf('.') + 1);
+    const namespaceEnd = localTypeInfo.name.lastIndexOf('.');
+    if (currentNamespace && localTypeInfo.name.slice(0, namespaceEnd) === currentNamespace) {
+        return localTypeInfo.name.slice(namespaceEnd + 1);
     }
-    return localTypeInfo.qname;
+    return localTypeInfo.name;
 }
 
 function renderNamespace(namespace: SmpXmlObject, context: CatalogueImportContext, parts: readonly string[]): string {
@@ -500,10 +498,11 @@ function renderDefaultValue(node: SmpXmlObject, childName: string, context: Cata
     return ` = ${renderCatalogueValue(child, context, currentNamespace, expectedType)}`;
 }
 
-function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportContext, currentNamespace: string, expectedTypeLink?: SmpXmlObject): string {
+function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportContext, currentNamespace: string, expectedType?: SmpXmlObject | string): string {
     const valueType = getXsiTypeLocalName(value, 'Types:Value');
     const fieldPrefix = getAttribute(value, 'Field') ? `.${getAttribute(value, 'Field')} = ` : '';
-    const resolvedExpectedType = resolveTypeInfo(expectedTypeLink, context);
+    const resolvedExpectedType = typeof expectedType === 'string' ? undefined : resolveTypeInfo(expectedType, context);
+    const xmlType = getXmlNode(resolvedExpectedType);
     switch (valueType) {
         case 'BoolValue':
             return `${fieldPrefix}${parseBooleanAttribute(value, 'Value') ? 'true' : 'false'}`;
@@ -520,12 +519,13 @@ function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportConte
             return `${fieldPrefix}${renderStringLiteral(getAttribute(value, 'Value') ?? '')}`;
         case 'EnumerationValue': {
             const literal = getAttribute(value, 'Literal');
-            const expectedName = expectedTypeLink ? renderCatalogueReferenceText(expectedTypeLink, context, currentNamespace, 'enumeration type') : undefined;
+            const expectedName = typeof expectedType === 'string' ? expectedType
+                : expectedType ? renderCatalogueReferenceText(expectedType, context, currentNamespace, 'enumeration type') : undefined;
             if (literal && expectedName) {
                 return `${fieldPrefix}${expectedName}.${literal}`;
             }
-            if (resolvedExpectedType && getXsiTypeLocalName(resolvedExpectedType.node) === 'Enumeration') {
-                const matchingLiteral = getChildObjects(resolvedExpectedType.node, 'Literal')
+            if (xmlType && getXsiTypeLocalName(xmlType) === 'Enumeration') {
+                const matchingLiteral = getChildObjects(xmlType, 'Literal')
                     .find(entry => getAttribute(entry, 'Value') === getAttribute(value, 'Value'));
                 if (matchingLiteral && expectedName) {
                     return `${fieldPrefix}${expectedName}.${getAttribute(matchingLiteral, 'Name')}`;
@@ -573,8 +573,8 @@ function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportConte
                 context.warnings.push(`Catalogue array default value StartIndex='${startIndex}' is not representable in XSMP and was discarded.`);
             }
             const inferredItemValueType = inferArrayItemValueType(valueType);
-            const itemType = resolvedExpectedType && getXsiTypeLocalName(resolvedExpectedType.node) === 'Array'
-                ? getChild(resolvedExpectedType.node, 'ItemType') as SmpXmlObject | undefined
+            const itemType = xmlType && getXsiTypeLocalName(xmlType) === 'Array'
+                ? getChild(xmlType, 'ItemType') as SmpXmlObject | undefined
                 : undefined;
             const items = getChildObjects(value, 'ItemValue').map(item => renderCatalogueValue(
                 inferredItemValueType && !getAttribute(item, 'xsi:type')
@@ -587,7 +587,7 @@ function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportConte
             return `${fieldPrefix}{${items.join(', ')}}`;
         }
         case 'StructureValue': {
-            const fieldInfos = getStructureFieldInfos(resolvedExpectedType?.node);
+            const fieldInfos = getStructureFieldInfos(xmlType);
             let positionalIndex = 0;
             const items = getChildObjects(value, 'FieldValue').map(item => {
                 const designatedField = getAttribute(item, 'Field');
@@ -606,7 +606,7 @@ function renderCatalogueValue(value: SmpXmlObject, context: CatalogueImportConte
     }
 }
 
-function resolveTypeInfo(typeLink: SmpXmlObject | undefined, context: CatalogueImportContext): TypeInfo | undefined {
+function resolveTypeInfo(typeLink: SmpXmlObject | undefined, context: CatalogueImportContext): SmpReference | undefined {
     if (!typeLink) {
         return undefined;
     }
@@ -614,34 +614,14 @@ function resolveTypeInfo(typeLink: SmpXmlObject | undefined, context: CatalogueI
     const fragment = hrefId?.includes('#') ? hrefId.slice(hrefId.indexOf('#') + 1) : undefined;
     const title = getAttribute(typeLink, 'xlink:title');
     if (!hrefId || hrefId.startsWith('#')) {
-        return resolveLocalTypeInfo(fragment, title, context);
+        return lookupReference(context.references, fragment, title);
     }
-    const externalTypeInfo = context.referenceResolver.resolveTypeInfo(typeLink, context.warnings, 'type');
-    if (externalTypeInfo) {
-        return externalTypeInfo;
-    }
-    return undefined;
+    return context.referenceResolver.resolveReference(hrefId, fragment, title, context.warnings, 'type');
 }
 
-function resolveLocalTypeInfo(
-    fragment: string | undefined,
-    title: string | undefined,
-    context: CatalogueImportContext,
-): TypeInfo | undefined {
-    if (fragment && context.typeById.has(fragment)) {
-        return context.typeById.get(fragment);
-    }
-    if (fragment && context.typeByQualifiedName.has(fragment)) {
-        return context.typeByQualifiedName.get(fragment);
-    }
-    if (!title) {
-        return undefined;
-    }
-    const exact = context.typeByQualifiedName.get(title);
-    if (exact) {
-        return exact;
-    }
-    return [...context.typeByQualifiedName.values()].find(candidate => candidate.qname.endsWith(`.${title}`) || candidate.qname === title);
+function getXmlNode(reference: SmpReference | undefined): SmpXmlObject | undefined {
+    const node = reference?.node;
+    return node && !ast.isNamedElement(node) ? node : undefined;
 }
 
 function getStructureFieldInfos(node: SmpXmlObject | undefined): StructureFieldInfo[] {
@@ -675,15 +655,16 @@ function renderAppliedAttribute(metadata: SmpXmlObject, context: CatalogueImport
     }
 
     const attributeTypeInfo = resolveTypeInfo(typeLink, context);
-    const attributeUnderlyingType = attributeTypeInfo ? getChild(attributeTypeInfo.node, 'Type') as SmpXmlObject | undefined : undefined;
-    const renderedValue = renderCatalogueValue(value, context, currentNamespace ?? attributeTypeInfo?.namespace ?? '', attributeUnderlyingType);
-    const literal = getAttribute(value, 'Literal');
-    if (!attributeUnderlyingType && attributeName === 'View' && literal) {
-        return `@${attributeName}(ViewKind.${literal})`;
-    }
-    const defaultValue = attributeTypeInfo ? getChild(attributeTypeInfo.node, 'Default') as SmpXmlObject | undefined : undefined;
+    const xmlType = getXmlNode(attributeTypeInfo);
+    const source = attributeTypeInfo?.node;
+    const valueType = ast.isAttributeType(source) ? source.type?.ref : undefined;
+    const attributeUnderlyingType = xmlType ? getChild(xmlType, 'Type') as SmpXmlObject | undefined
+        : valueType ? fqn(valueType) : undefined;
+    const namespace = currentNamespace ?? attributeTypeInfo?.name.slice(0, attributeTypeInfo.name.lastIndexOf('.')) ?? '';
+    const renderedValue = renderCatalogueValue(value, context, namespace, attributeUnderlyingType);
+    const defaultValue = xmlType ? getChild(xmlType, 'Default') as SmpXmlObject | undefined : undefined;
     const renderedDefault = defaultValue && attributeUnderlyingType
-        ? renderCatalogueValue(defaultValue, context, currentNamespace ?? attributeTypeInfo?.namespace ?? '', attributeUnderlyingType)
+        ? renderCatalogueValue(defaultValue, context, namespace, attributeUnderlyingType)
         : undefined;
     if (renderedDefault && renderedDefault === renderedValue) {
         return `@${attributeName}`;
@@ -749,18 +730,21 @@ function renderVisibility(node: SmpXmlObject, allowVisibility = true): string {
     return visibility ? `${visibility} ` : '';
 }
 
-function canRenderNullptr(typeInfo: TypeInfo | undefined): boolean {
+function canRenderNullptr(typeInfo: SmpReference | undefined): boolean {
     if (!typeInfo) {
         return false;
     }
-    switch (getXsiTypeLocalName(typeInfo.node)) {
+    const node = typeInfo.node;
+    switch (ast.isNamedElement(node) ? node.$type : getXsiTypeLocalName(node)) {
         case 'Array':
+        case 'ArrayType':
         case 'AttributeType':
         case 'Enumeration':
         case 'Float':
         case 'Integer':
         case 'PrimitiveType':
         case 'String':
+        case 'StringType':
         case 'Structure':
             return false;
         default:

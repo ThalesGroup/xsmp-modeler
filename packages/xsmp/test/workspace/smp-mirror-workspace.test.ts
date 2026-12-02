@@ -22,6 +22,34 @@ afterEach(() => {
 });
 
 describe('SMP mirror workspace support', () => {
+    test('resolves builtin catalogue IDs and qualified names during workspace initialization', async () => {
+        const sources: string[] = [];
+        for (const [standard, fragment] of [
+            ['ECSS_SMP_2020', 'Smp.Services.IEventManager'],
+            ['ECSS_SMP_2025', '_smp2_Smp.xml_Smp.Services.IEventManager'],
+        ]) {
+            const directory = createProject(tempDir, standard, `project '${standard}' using '${standard}'\nsource 'src'\n`, {
+                'src/events.smpcat': `<Catalogue:Catalogue xmlns:Catalogue="http://www.ecss.nl/smp/2019/Smdl/Catalogue" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xlink="http://www.w3.org/1999/xlink" Name="Events_${standard}">
+  <Namespace Name="demo">
+    <Type xsi:type="Catalogue:Interface" Id="events" Name="IEvents" Uuid="11111111-1111-1111-1111-00000000${standard.slice(-4)}">
+      <Base xlink:href="http://www.ecss.nl/smp/2019/Smdl#${fragment}"/>
+    </Type>
+  </Namespace>
+</Catalogue:Catalogue>`,
+            });
+            sources.push(path.join(directory, 'src', 'events.smpcat'));
+        }
+        const services = await createBuiltinTestXsmpServices(NodeFileSystem);
+        await services.shared.workspace.WorkspaceManager.initializeWorkspace([{ name: 'workspace', uri: URI.file(tempDir).toString() }]);
+        for (const sourcePath of sources) {
+            const uri = services.shared.SmpWorkspaceIndex.getMirrorUriForSourcePath(sourcePath)!;
+            expect(services.shared.SmpMirrorManager.getMirrorContent(uri)).toContain('interface IEvents extends Smp.Services.IEventManager');
+            const document = services.shared.workspace.LangiumDocuments.getDocument(uri);
+            expect(document).toBeDefined();
+            expect(document?.diagnostics?.filter(diagnostic => diagnostic.severity === 1)).toEqual([]);
+        }
+    });
+
     test.each([
         ['native content', 'src/local.xsmpcat', FileChangeType.Changed, 'catalogue Renamed\n// changed\n'],
         ['generated output', 'smdl-gen/generated.smpcat', FileChangeType.Created, createSmpCatalogue('generated', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')],

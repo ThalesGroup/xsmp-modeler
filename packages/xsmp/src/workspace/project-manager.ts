@@ -11,9 +11,9 @@ export const SmpStandards: string[] = ['ECSS_SMP_2020', 'ECSS_SMP_2025'];
 
 export class ProjectManager {
     protected readonly projectsCache: SimpleCache<string, ast.Project[]>;
-    protected readonly projectCache: SimpleCache<URI, ast.Project | undefined>;
+    protected readonly projectCache: SimpleCache<string, ast.Project | undefined>;
     protected readonly dependenciesCache: SimpleCache<URI, Set<ast.Project>>;
-    protected readonly visibleUrisCache: Map<ast.Project | URI, Set<string>>;
+    protected readonly visibleUrisCache: Map<ast.Project | string, Set<string>>;
     protected readonly documents: LangiumDocuments;
     protected readonly services: LangiumSharedCoreServices;
     protected readonly contributionRegistry: XsmpContributionRegistry;
@@ -24,9 +24,9 @@ export class ProjectManager {
         this.services = services;
         this.contributionRegistry = services.ContributionRegistry;
         this.projectsCache = new SimpleCache<string, ast.Project[]>();
-        this.projectCache = new SimpleCache<URI, ast.Project | undefined>();
+        this.projectCache = new SimpleCache<string, ast.Project | undefined>();
         this.dependenciesCache = new SimpleCache<URI, Set<ast.Project>>();
-        this.visibleUrisCache = new Map<ast.Project | URI, Set<string>>();
+        this.visibleUrisCache = new Map<ast.Project | string, Set<string>>();
     }
 
     /** Preserve ownership/dependencies on internal edits, but replace contexts holding old AST descriptions. */
@@ -62,7 +62,7 @@ export class ProjectManager {
     }
 
     getProjectForUri(uri: URI): ast.Project | undefined {
-        return this.projectCache.get(uri, () => this.doGetProject(uri));
+        return this.projectCache.get(uri.toString(), () => this.doGetProject(uri));
     }
 
     protected doGetProject(uri: URI): ast.Project | undefined {
@@ -133,29 +133,33 @@ export class ProjectManager {
 
     /** Shared until a visible document changes; callers must not mutate the set. */
     getVisibleUris(document: LangiumDocument): Set<string> {
-        const project = this.getProject(document);
+        return this.getVisibleUrisForUri(document.uri);
+    }
+
+    getVisibleUrisForUri(uri: URI): Set<string> {
+        const project = this.getProjectForUri(uri);
         // Use the project node so its standalone xsmp.project document cannot share this key.
-        const key = project ?? document.uri;
+        const key = project ?? uri.toString();
         let visible = this.visibleUrisCache.get(key);
         if (!visible) {
             visible = project ? this.computeVisibleUris(project)
-                : isBuiltinLibrary(document.uri) ? this.computeBuiltinVisibleUris(document)
-                    : this.computeStandaloneVisibleUris(document);
+                : isBuiltinLibrary(uri) ? this.computeBuiltinVisibleUris(uri)
+                    : this.computeStandaloneVisibleUris(uri);
             this.visibleUrisCache.set(key, visible);
         }
         return visible;
     }
 
-    protected computeBuiltinVisibleUris(document: LangiumDocument): Set<string> {
-        const uris = this.collectCoreBuiltinUris(this.getBuiltinStandard(document.uri));
-        uris.add(document.uri.toString());
+    protected computeBuiltinVisibleUris(uri: URI): Set<string> {
+        const uris = this.collectCoreBuiltinUris(this.getBuiltinStandard(uri));
+        uris.add(uri.toString());
         return uris;
     }
 
-    protected computeStandaloneVisibleUris(document: LangiumDocument): Set<string> {
-        const standard = this.getBuiltinStandard(document.uri) ?? 'ECSS_SMP_2020';
+    protected computeStandaloneVisibleUris(uri: URI): Set<string> {
+        const standard = this.getBuiltinStandard(uri) ?? 'ECSS_SMP_2020';
         const uris = this.collectCoreBuiltinUris(standard);
-        uris.add(document.uri.toString());
+        uris.add(uri.toString());
         return uris;
     }
 

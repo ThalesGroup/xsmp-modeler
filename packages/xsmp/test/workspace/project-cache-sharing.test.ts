@@ -50,6 +50,8 @@ describe('Project cache sharing', () => {
 
             const one = workspace.document('one.xsmpcat');
             const two = workspace.document('two.xsmpcat');
+            expect(manager.getVisibleUrisForUri(URI.parse(one.uri.toString()))).toBe(visibility(one));
+            expect(manager.getVisibleUrisForUri(URI.parse(one.uri.toString()))).toBe(visibility(one));
             expect(visibility(one)).not.toBe(visibility(two));
             expect(visibility(one)).toContain(one.uri.toString());
             expect(visibility(one)).not.toContain(two.uri.toString());
