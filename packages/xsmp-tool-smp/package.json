@@ -19,7 +19,7 @@
     },
     "dependencies": {
         "langium": "4.4.2",
-        "xmlbuilder2": "^4.0.3",
+        "xmlbuilder2": "^5.1.5",
         "@xsmp/core": "2.1.0"
     }
 }
